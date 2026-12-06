@@ -1,153 +1,79 @@
-# Jogo de Adivinhação com Flask
+# Guess Game com Docker Compose
 
-Este é um simples jogo de adivinhação desenvolvido utilizando o framework Flask. O jogador deve adivinhar uma senha criada aleatoriamente, e o sistema fornecerá feedback sobre o número de letras corretas e suas respectivas posições.
+Implementação do trabalho prático da Unidade 1 sobre o [Guess Game de fams](https://github.com/fams/guess_game), a partir do commit `2c159435e19104f7453e2e6001373ba891487de1`. O frontend usa Node.js 18 no build, e o backend roda com Python 3.12.
 
-## Funcionalidades
+## Instalação e execução
 
-- Criação de um novo jogo com uma senha fornecida pelo usuário.
-- Adivinhe a senha e receba feedback se as letras estão corretas e/ou em posições corretas.
-- As senhas são armazenadas  utilizando base64.
-- As adivinhações incorretas retornam uma mensagem com dicas.
-  
-## Requisitos
-
-- Python 3.8+ - 3.12
-- Flask
-- Um banco de dados local (ou um mecanismo de armazenamento configurado em `current_app.db`)
-- node 18.17.0
-
-## Instalação
-
-1. Clone o repositório:
+1. Instale o Docker Desktop ou o Docker Engine com o plugin Docker Compose v2. No Docker Desktop, use containers Linux. Confirme a instalação com `docker version` e `docker compose version`.
+2. Clone este repositório pelo botão **Code** do GitHub e abra um terminal na raiz.
+3. Opcionalmente, copie `.env.example` para `.env` para definir versões, porta e credenciais locais.
+4. Execute:
 
    ```bash
-   git clone https://github.com/fams/guess_game.git
-   cd guess-game
+   docker compose up -d --build
+   docker compose ps
    ```
 
-2. Crie um ambiente virtual e ative-o:
+5. Acesse **[http://localhost:8080](http://localhost:8080)**. Se configurar `HTTP_PORT`, use a porta escolhida. Na interface, crie uma partida, copie o código gerado e use-o para enviar um palpite.
 
-   ```bash
-   python3 -m venv venv
-   source venv/bin/activate  # Linux/Mac
-   venv\Scripts\activate  # Windows
-   ```
+## Arquitetura
 
-3. Instale as dependências:
+| Serviço | Função |
+| --- | --- |
+| `frontend` | O build multiestágio compila o React com Node.js 18, usando `/api` como base. O NGINX serve o build e encaminha `/api/*` ao Flask, removendo o prefixo. |
+| `backend` | Duas réplicas executam a mesma aplicação Flask com Gunicorn na porta interna 5000. Ambas usam o Postgres para acessar as partidas. |
+| `db` | Postgres 16. O volume nomeado `postgres_data` mantém o diretório de dados separado do container. |
 
-   ```bash
-   pip install -r requirements.txt
-   ```
+A rede `web` liga o NGINX ao Flask. A rede interna `database` liga o Flask ao Postgres. Apenas a porta HTTP do NGINX é publicada no host.
 
-4. Configure o banco de dados com as variáveis de ambiente no arquivo start-backend.sh
-    1. Para sqlite
+O NGINX usa round robin entre os endereços retornados pelo DNS interno do Docker para `backend`. A resolução periódica incorpora alterações de IP quando as réplicas são recriadas. A configuração usa o módulo upstream do NGINX, com suporte a resolução dinâmica a partir da versão 1.27.3. O proxy pode tentar outra réplica em caso de erro de conexão. Uma requisição POST já enviada ao backend segue a política padrão do NGINX para métodos não idempotentes.
 
-        ```bash
-            export FLASK_APP="run.py"
-            export FLASK_DB_TYPE="sqlite"            # Use SQLITE
-            export FLASK_DB_PATH="caminho/db.sqlite" # caminho do banco
-        ```
+Os três serviços usam `restart: unless-stopped`, que reinicia containers cujo processo termina. O backend aguarda o Postgres aceitar conexões antes de iniciar. Se o Postgres cair com o jogo em execução, uma requisição pode falhar ao detectar a conexão perdida. O Gunicorn então substitui o worker para abrir uma nova conexão. O banco e o proxy são instâncias únicas, de modo que a indisponibilidade deles pode interromper o acesso temporariamente.
 
-    2. Para Postgres
+## Verificação
 
-        ```bash
-            export FLASK_APP="run.py"
-            export FLASK_DB_TYPE="postgres"       # Use postgres
-            export FLASK_DB_USER="postgres"       # Usuário do banco
-            export FLASK_DB_NAME="postgres"       # Nome do Banco
-            export FLASK_DB_PASSWORD="secretpass" # Senha do banco
-            export FLASK_DB_HOST="localhost"      # Hostname
-            export FLASK_DB_PORT="5432"           # Porta
-        ```
+Os comandos abaixo usam um terminal Bash. No Windows, use Git Bash ou WSL.
 
-    3. Para DynamoDB
+```bash
+url=http://localhost:8080
+curl -fsS "$url/" > /dev/null
+for i in 1 2 3 4; do
+  curl -fsS -D - -o /dev/null "$url/api/health" | grep -i '^X-Backend-Address:'
+done
 
-        ```bash
-        export FLASK_APP="run.py"
-        export FLASK_DB_TYPE="dynamodb"       # Use postgres
-        export AWS_DEFAULT_REGION="us-east-1" # AWS region
-        export AWS_ACCESS_KEY_ID="FAKEACCESSKEY123456" 
-        export AWS_SECRET_ACCESS_KEY="FakeSecretAccessKey987654321"
-        export AWS_SESSION_TOKEN="FakeSessionTokenABCDEFGHIJKLMNOPQRSTUVXYZ1234567890"
-        ```
+curl -fsS -H 'Content-Type: application/json' \
+  -d '{"password":"abcd"}' "$url/api/create"
+```
 
-5. Execute o backend
+As chamadas de saúde devem mostrar dois endereços distintos. Copie o `game_id` obtido e use-o no comando abaixo. A resposta esperada é `{"result":"Correct"}`.
 
-   ```bash
-   ./start-backend.sh &
-   ```
+```bash
+game_id=COLE_O_ID
+curl -fsS -H 'Content-Type: application/json' \
+  -d '{"guess":"abcd"}' "$url/api/guess/$game_id"
+```
 
-6. Cuidado! verifique se o seu linux está lendo o arquivo .sh com fim de linha do windows CRLF. Para verificar utilize o vim -b start-backend.sh
+Para confirmar a persistência, execute `docker compose down`, suba o projeto novamente com `docker compose up -d` e repita o palpite com o mesmo ID. A opção `down -v` remove o volume e apaga as partidas.
 
-## Frontend
-No diretorio de frontend
+Para observar o balanceamento com uma réplica fora do ar, execute `docker stop "$(docker compose ps -q backend | tail -n 1)"`. Repita a consulta de saúde e restaure a configuração com `docker compose up -d backend`. Para testar a política de reinício com o processo em execução há pelo menos 10 segundos, use `docker compose exec --index 1 backend kill -TERM 1` e verifique a recuperação com `docker compose ps`.
 
-1. Instale o node com o nvm. Se não tiver o nvm instalado, siga o [tutorial](https://github.com/nvm-sh/nvm?tab=readme-ov-file#installing-and-updating)
+## Atualizações
 
-    ```bash
-    nvm install 18.17.0
-    nvm use 18.17.0
-    # Habilite o yarn
-    corepack enable
-    ```
+Edite `.env` e aplique apenas o serviço desejado.
 
-2. Instale as dependências do node com o npm:
+| Componente | Variável de versão | Imagem publicada |
+| --- | --- | --- |
+| Flask | `BACKEND_VERSION` | Configure `BACKEND_IMAGE` com o nome no registro. |
+| React e NGINX | `FRONTEND_VERSION` | Configure `FRONTEND_IMAGE` com o nome no registro. |
+| Postgres | `POSTGRES_VERSION` | Use uma tag compatível com o volume existente. |
 
-    ```bash
-    npm install
-    ```
+Para uma imagem publicada, substitua `SERVICO` por `backend`, `frontend` ou `db`:
 
-3. Exporte a url onde está executando o backend e execute o backend.
+```bash
+docker compose pull SERVICO
+docker compose up -d --no-build SERVICO
+```
 
-   ```bash
-    export REACT_APP_BACKEND_URL=http://localhost:5000
-    yarn start
-   ```
+Para gerar uma nova versão local do Flask ou do frontend, ajuste a tag e execute `docker compose up -d --build backend` ou `docker compose up -d --build frontend`. Para atualizar a imagem base do runtime ou do NGINX, ajuste o `FROM` do Dockerfile correspondente antes de gerar a nova imagem. Alterações de versão principal do Postgres exigem backup e migração dos dados. Alterar `POSTGRES_PASSWORD` depois de inicializar o volume exige também atualizar a senha da função no banco. A senha da configuração padrão é destinada ao ambiente local do trabalho.
 
-## Como Jogar
-
-### 1. Criar um novo jogo
-
-Acesse a url do frontend http://localhost:3000
-
-Digite uma frase secreta
-
-Envie
-
-Salve o game-id
-
-
-### 2. Adivinhar a senha
-
-Acesse a url do frontend http://localhost:3000
-
-Vá para o endponint breaker
-
-entre com o game_id que foi gerado pelo Creator
-
-Tente adivinhar
-
-## Estrutura do Código
-
-### Rotas:
-
-- **`/create`**: Cria um novo jogo. Armazena a senha codificada em base64 e retorna um `game_id`.
-- **`/guess/<game_id>`**: Permite ao usuário adivinhar a senha. Compara a adivinhação com a senha armazenada e retorna o resultado.
-
-### Classes Importantes:
-
-- **`Guess`**: Classe responsável por gerenciar a lógica de comparação entre a senha e a tentativa do jogador.
-- **`WrongAttempt`**: Exceção personalizada que é levantada quando a tentativa está incorreta.
-
-
-
-## Melhorias Futuras
-
-- Implementar autenticação de usuário para salvar e carregar jogos.
-- Adicionar limite de tentativas.
-- Melhorar a interface de feedback para as tentativas de adivinhação.
-
-## Licença
-
-Este projeto está licenciado sob a [MIT License](LICENSE).
-
+Para enviar a atividade, use a URL do repositório no GitHub. A URL local acima serve para executar e avaliar o jogo após subir o Compose.
